@@ -3,7 +3,7 @@ import IOKit
 import IOKit.hidsystem
 import ServiceManagement
 
-let version = "1.0.1"
+let version = "1.0.2"
 
 // MARK: - Config
 
@@ -334,7 +334,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let running = NSWorkspace.shared.runningApplications
             .filter { $0.activationPolicy == .regular && $0.bundleIdentifier != nil }
             .sorted { ($0.localizedName ?? "") < ($1.localizedName ?? "") }
-        for app in running {
+        // An app can run more than once, but needs listing only once.
+        var listed = Set<String>()
+        for app in running where listed.insert(app.bundleIdentifier!).inserted {
             let id = app.bundleIdentifier!
             let name = app.localizedName ?? id
             if config.rules.contains(where: { $0.apps == [id] }) {
