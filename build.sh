@@ -28,7 +28,12 @@ PLIST
 codesign --force --sign - "$app"
 
 if [ "${1:-}" = install ]; then
+    if launchctl list | grep -q sh.brew.fn-switch; then
+        echo "The Homebrew copy is running. Stop it first: brew services stop fn-switch"
+        exit 1
+    fi
     pkill -x FnSwitch || true
+    while pgrep -x FnSwitch >/dev/null; do sleep 0.2; done
     mkdir -p "$HOME/Applications"
     rm -rf "$HOME/Applications/FnSwitch.app"
     cp -R "$app" "$HOME/Applications/"

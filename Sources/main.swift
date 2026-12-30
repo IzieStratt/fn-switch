@@ -3,13 +3,17 @@ import IOKit
 import IOKit.hidsystem
 import ServiceManagement
 
-let version = "1.0.0"
+let version = "1.0.1"
 
 // MARK: - Config
 
 enum When: String, Codable { case running, focused }
 
 struct Rule: Codable {
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case name, enabled, when, minecraft, apps, command, standardFunctionKeys
+    }
+
     var name: String
     var enabled: Bool?
     /// "running" (default): active while the app is open. "focused": only while it is in front.
@@ -25,6 +29,10 @@ struct Rule: Codable {
 }
 
 struct Config: Codable {
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case standardFunctionKeys, showMenuBarIcon, rules
+    }
+
     /// The toggle's state when no rule is active.
     var standardFunctionKeys: Bool
     /// Default true. Set to false to run without a menu bar icon.
@@ -32,41 +40,61 @@ struct Config: Codable {
     /// Earlier rules win if several are active.
     var rules: [Rule]
 
-    static let initial = Config(
-        standardFunctionKeys: false,
-        rules: [Rule(name: "Minecraft", enabled: true, when: .running, minecraft: true)])
+    /// A new rules file treats the current setting as the normal one.
+    static var initial: Config {
+        Config(
+            standardFunctionKeys: FunctionKeys.saved,
+            rules: [Rule(name: "Minecraft", enabled: true, when: .running, minecraft: true)])
+    }
 
     static let url = ProcessInfo.processInfo.environment["FNSWITCH_CONFIG"].map { URL(fileURLWithPath: $0) }
         ?? FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".config/fnswitch/config.json")
 
     static func load() throws -> Config {
-        if !FileManager.default.fileExists(atPath: url.path) { try initial.save() }
-        return try JSONDecoder().decode(Config.self, from: Data(contentsOf: url))
+        // Doesn't follow links, so a dangling link is an error rather than replaced.
+        if (try? FileManager.default.attributesOfItem(atPath: url.path)) == nil { try initial.save() }
+        let data = try Data(contentsOf: url)
+        let config = try JSONDecoder().decode(Config.self, from: data)
+        try rejectUnknownKeys(in: data)
+        return config
+    }
+
+    /// A misspelled key would be ignored, then lost at the next save.
+    private static func rejectUnknownKeys(in data: Data) throws {
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        var unknown = Set(root.keys).subtracting(CodingKeys.allCases.map(\.rawValue))
+        for rule in root["rules"] as? [[String: Any]] ?? [] {
+            unknown.formUnion(Set(rule.keys).subtracting(Rule.CodingKeys.allCases.map(\.rawValue)))
+        }
+        guard unknown.isEmpty else {
+            throw DecodingError.dataCorrupted(.init(
+                codingPath: [], debugDescription: "Unknown key: \(unknown.sorted().joined(separator: ", "))"))
+        }
     }
 
     func save() throws {
+        // Write through a symlink, such as one into a dotfiles folder.
+        let target = Config.url.resolvingSymlinksInPath()
         try FileManager.default.createDirectory(
-            at: Config.url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        try encoder.encode(self).write(to: Config.url, options: .atomic)
+        try encoder.encode(self).write(to: target, options: .atomic)
     }
 }
 
 // MARK: - The toggle
 
 enum FunctionKeys {
+    /// The setting as System Settings has it now.
+    static var saved: Bool {
+        CFPreferencesCopyAppValue(
+            "com.apple.keyboard.fnState" as CFString, kCFPreferencesAnyApplication) as? Bool ?? false
+    }
+
     static func set(_ standard: Bool) -> Bool {
         var succeeded = false
-        // The saved preference, which System Settings shows.
-        let key = "com.apple.keyboard.fnState" as CFString
-        CFPreferencesSetValue(
-            key, standard as CFBoolean, kCFPreferencesAnyApplication,
-            kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
-        CFPreferencesSynchronize(
-            kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
-
         // The live keyboard driver.
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"))
         if service != 0 {
@@ -75,11 +103,19 @@ enum FunctionKeys {
                 let result = IOHIDSetCFTypeParameter(
                     connection, "HIDFKeyMode" as CFString, (standard ? 1 : 0) as CFNumber)
                 succeeded = result == KERN_SUCCESS
-                if !succeeded { NSLog("FnSwitch: setting HIDFKeyMode failed (\(result))") }
                 IOServiceClose(connection)
             }
             IOObjectRelease(service)
         }
+
+        guard succeeded else { return false }
+
+        // The saved preference, which System Settings shows.
+        CFPreferencesSetValue(
+            "com.apple.keyboard.fnState" as CFString, standard as CFBoolean, kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        CFPreferencesSynchronize(
+            kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
 
         // Make the rest of the system reread the preference.
         let activate = Process()
@@ -87,7 +123,7 @@ enum FunctionKeys {
             "/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings")
         activate.arguments = ["-u"]
         do { try activate.run() } catch { NSLog("FnSwitch: activateSettings failed: \(error)") }
-        return succeeded
+        return true
     }
 }
 
@@ -115,8 +151,10 @@ final class Proc {
         var buffer = [UInt8](repeating: 0, count: size)
         guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size > 4 else { return "" }
         let argc = Int(buffer.withUnsafeBytes { $0.load(as: Int32.self) })
-        return buffer[4..<size].split(separator: 0, omittingEmptySubsequences: true)
-            .dropFirst().prefix(argc)
+        // Empty arguments count, or environment variables would be read in their place.
+        let arguments = buffer[4..<size].drop { $0 != 0 }.drop { $0 == 0 }
+        return arguments.split(separator: 0, maxSplits: max(0, argc), omittingEmptySubsequences: false)
+            .prefix(max(0, argc))
             .map { String(decoding: $0, as: UTF8.self) }
             .joined(separator: " ").lowercased()
     }()
@@ -129,7 +167,9 @@ final class Proc {
             "net.minecraft.launchwrapper.launch", "knotclient", "--assetindex",
         ]
         if entryPoints.contains(where: command.contains) { return true }
-        // Other launchers: the game client loads LWJGL, a server does not.
+        // Other launchers: the game client loads LWJGL. Development servers can have it too.
+        let server = ["nogui", "knotserver", "net.minecraft.server", "forgeserver"]
+        if server.contains(where: command.contains) { return false }
         return command.contains("lwjgl") && (command.contains("minecraft") || command.contains("mojang"))
     }
 
@@ -196,7 +236,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.menu = menu
 
         // Restore the normal state when killed or logging out, too.
-        for number in [SIGTERM, SIGINT] {
+        for number in [SIGTERM, SIGINT, SIGHUP] {
             signal(number, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
             source.setEventHandler { NSApp.terminate(nil) }
@@ -221,11 +261,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        apply(config.standardFunctionKeys)
+        if hasLoaded { apply(config.standardFunctionKeys) }
     }
 
     @objc private func reapply() {
-        applied = nil
+        // Hand the saved setting back to the driver, keeping any change made by hand.
+        _ = FunctionKeys.set(FunctionKeys.saved)
         update()
     }
 
@@ -235,10 +276,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             configError = nil
             hasLoaded = true
         } catch {
-            configError = "Rules file has an error. Using \(hasLoaded ? "the last working" : "the default") rules."
+            configError = "Rules file has an error. \(hasLoaded ? "Using the last working rules." : "Your keys are left as they are.")"
         }
-        active = paused ? nil : activeRule(in: config)
-        apply(active.map { $0.standardFunctionKeys ?? true } ?? config.standardFunctionKeys)
+        active = paused || !hasLoaded ? nil : activeRule(in: config)
+        if hasLoaded { apply(active.map { $0.standardFunctionKeys ?? true } ?? config.standardFunctionKeys) }
 
         let symbol = configError != nil || failed ? "exclamationmark.triangle"
             : active != nil ? "keyboard.fill" : "keyboard"
@@ -253,16 +294,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         // Left unapplied on failure, so the next poll tries again.
-        failed = !FunctionKeys.set(standard)
-        guard !failed else { return }
+        guard FunctionKeys.set(standard) else {
+            // Logged once, not at every retry.
+            if !failed { NSLog("FnSwitch: couldn't change the function keys, retrying") }
+            failed = true
+            return
+        }
+        failed = false
         applied = standard
         NSLog("FnSwitch: standard function keys \(standard ? "on" : "off") (\(active?.name ?? "no rule active"))")
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        let on = CFPreferencesCopyAppValue(
-            "com.apple.keyboard.fnState" as CFString, kCFPreferencesAnyApplication) as? Bool ?? false
+        let on = FunctionKeys.saved
         var status = "Standard function keys \(on ? "on" : "off")"
         if failed {
             status = "Couldn't change function keys. Retrying…"
@@ -278,6 +323,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for (index, rule) in config.rules.enumerated() {
             let entry = add(to: menu, short(rule.name), #selector(toggleRule(_:)))
             entry.tag = index
+            entry.representedObject = rule.name
             entry.state = (rule.enabled ?? true) ? .on : .off
         }
         if config.rules.isEmpty { menu.addItem(withTitle: "No rules yet", action: nil, keyEquivalent: "") }
@@ -328,7 +374,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func toggleRule(_ sender: NSMenuItem) {
-        guard var latest = try? Config.load(), latest.rules.indices.contains(sender.tag) else { return }
+        guard var latest = try? Config.load(), latest.rules.indices.contains(sender.tag),
+              latest.rules[sender.tag].name == sender.representedObject as? String else { return }
         latest.rules[sender.tag].enabled = !(latest.rules[sender.tag].enabled ?? true)
         save(latest)
     }
@@ -381,7 +428,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func hideIcon() {
-        guard var latest = try? Config.load() else { return }
         let alert = NSAlert()
         alert.messageText = "Hide the menu bar icon?"
         let command = fromHomebrew ? "fnswitch" : "\"\(Bundle.main.executablePath ?? "fnswitch")\""
@@ -389,7 +435,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.addButton(withTitle: "Hide Icon")
         alert.addButton(withTitle: "Cancel")
         NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard alert.runModal() == .alertFirstButtonReturn, var latest = try? Config.load() else { return }
         latest.showMenuBarIcon = false
         save(latest)
     }
@@ -404,7 +450,11 @@ func lockSingleInstance() -> Bool {
     let directory = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/fnswitch")
     try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let file = open(directory.appendingPathComponent("lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
-    return file >= 0 && flock(file, LOCK_EX | LOCK_NB) == 0
+    guard file >= 0 else {
+        print("Couldn't open \(directory.path)/lock. Check that you can write to that folder.")
+        exit(1)
+    }
+    return flock(file, LOCK_EX | LOCK_NB) == 0
 }
 
 switch CommandLine.arguments.dropFirst().first {

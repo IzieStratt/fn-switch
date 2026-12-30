@@ -30,9 +30,17 @@ brew uninstall fn-switch
 
 Stopping the service puts the toggle back to your normal setting.
 
+## Upgrade
+
+```sh
+brew upgrade fn-switch
+brew services restart fn-switch
+```
+
 ## Develop
 
-`./test.sh` builds it and checks the matching without touching your keyboard setting.
+Stop FnSwitch first (`brew services stop fn-switch`). `./test.sh` then builds it and checks the
+matching without touching your keyboard setting.
 `./build.sh install` puts a local build in `~/Applications`.
 
 ## Rules
@@ -64,4 +72,5 @@ a couple of seconds.
 | `enabled` | Set to `false` to keep a rule without using it. |
 
 The first active rule in the list wins. The toggle is only changed when the wanted state
-changes, and is put back to the top-level value when you quit.
+changes, and is put back to the top-level value when you quit. A new rules file takes your
+current setting as that value. If the file has an error, fix it: unknown keys count as errors.
