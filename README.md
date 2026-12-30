@@ -37,7 +37,7 @@ Stopping the service puts the toggle back to your normal setting.
 
 ## Rules
 
-Rules live in `~/.config/fnswitch/config.json` (menu: **Edit Rules…**). Changes apply within
+Rules live in `~/.config/fnswitch/config.json` (menu: **Edit Rules File**). Changes apply within
 a couple of seconds.
 
 ```json

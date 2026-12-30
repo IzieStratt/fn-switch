@@ -47,5 +47,5 @@ expect "other Java ignored" "no rule active" "$mc" -jar something.jar
 expect "disabled rule"      "no rule active" "$off" net.minecraft.client.main.Main
 expect "command rule"       "active: Cmd"    "$cmd" "$a" "$b"
 expect "command needs all"  "no rule active" "$cmd" "$a"
-expect "typo rejected"      "config error"   "$typo" x
+expect "typo rejected"      "Couldn't read"   "$typo" x
 exit $failed

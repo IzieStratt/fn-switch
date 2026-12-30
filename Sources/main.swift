@@ -179,6 +179,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var item: NSStatusItem!
     private var config = Config.initial
     private var configError: String?
+    private var hasLoaded = false
+    private var failed = false
     private var active: Rule?
     private var applied: Bool?
     private var paused = false
@@ -231,13 +233,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do {
             config = try Config.load()
             configError = nil
+            hasLoaded = true
         } catch {
-            configError = "Config error, using the last good one"
+            configError = "Rules file has an error. Using \(hasLoaded ? "the last working" : "the default") rules."
         }
         active = paused ? nil : activeRule(in: config)
         apply(active.map { $0.standardFunctionKeys ?? true } ?? config.standardFunctionKeys)
 
-        let symbol = configError != nil ? "exclamationmark.triangle"
+        let symbol = configError != nil || failed ? "exclamationmark.triangle"
             : active != nil ? "keyboard.fill" : "keyboard"
         item.isVisible = config.showMenuBarIcon ?? true
         item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "FnSwitch")
@@ -245,47 +248,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Only acts on changes, so flipping the toggle by hand sticks until a rule starts or stops.
     private func apply(_ standard: Bool) {
-        guard standard != applied else { return }
+        guard standard != applied else {
+            failed = false
+            return
+        }
         // Left unapplied on failure, so the next poll tries again.
-        guard FunctionKeys.set(standard) else { return }
+        failed = !FunctionKeys.set(standard)
+        guard !failed else { return }
         applied = standard
         NSLog("FnSwitch: standard function keys \(standard ? "on" : "off") (\(active?.name ?? "no rule active"))")
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        let status = paused ? "Paused" : active.map { "Active: \($0.name)" } ?? "No rule active"
+        let on = CFPreferencesCopyAppValue(
+            "com.apple.keyboard.fnState" as CFString, kCFPreferencesAnyApplication) as? Bool ?? false
+        var status = "Standard function keys \(on ? "on" : "off")"
+        if failed {
+            status = "Couldn't change function keys. Retrying…"
+        } else if paused {
+            status = "Paused. " + status
+        } else if let active, on == (active.standardFunctionKeys ?? true) {
+            status += " for \(short(active.name))"
+        }
         menu.addItem(withTitle: status, action: nil, keyEquivalent: "")
         if let configError { menu.addItem(withTitle: configError, action: nil, keyEquivalent: "") }
         menu.addItem(.separator())
 
         for (index, rule) in config.rules.enumerated() {
-            let entry = add(to: menu, rule.name, #selector(toggleRule(_:)))
+            let entry = add(to: menu, short(rule.name), #selector(toggleRule(_:)))
             entry.tag = index
             entry.state = (rule.enabled ?? true) ? .on : .off
         }
+        if config.rules.isEmpty { menu.addItem(withTitle: "No rules yet", action: nil, keyEquivalent: "") }
         menu.addItem(.separator())
-        add(to: menu, paused ? "Resume" : "Pause", #selector(togglePause))
+        add(to: menu, paused ? "Resume Rules" : "Pause Rules", #selector(togglePause))
 
         let apps = NSMenu()
         let running = NSWorkspace.shared.runningApplications
             .filter { $0.activationPolicy == .regular && $0.bundleIdentifier != nil }
             .sorted { ($0.localizedName ?? "") < ($1.localizedName ?? "") }
         for app in running {
-            let entry = add(to: apps, app.localizedName ?? app.bundleIdentifier!, #selector(addRule(_:)))
-            entry.representedObject = app.bundleIdentifier
+            let id = app.bundleIdentifier!
+            let name = app.localizedName ?? id
+            if config.rules.contains(where: { $0.apps == [id] }) {
+                apps.addItem(withTitle: "\(short(name)) (added)", action: nil, keyEquivalent: "")
+            } else {
+                let entry = add(to: apps, short(name), #selector(addRule(_:)))
+                entry.representedObject = [id, name]
+            }
         }
         let addItem = menu.addItem(withTitle: "Add Rule for App", action: nil, keyEquivalent: "")
         addItem.submenu = apps
 
-        add(to: menu, "Edit Rules…", #selector(editConfig))
+        add(to: menu, "Edit Rules File", #selector(editConfig))
         if !fromHomebrew {
             add(to: menu, "Start at Login", #selector(toggleLogin)).state =
                 SMAppService.mainApp.status == .enabled ? .on : .off
         }
         add(to: menu, "Hide Menu Bar Icon…", #selector(hideIcon))
         menu.addItem(.separator())
-        add(to: menu, "Quit", #selector(quit))
+        add(to: menu, "Quit FnSwitch", #selector(quit))
+    }
+
+    private func short(_ name: String) -> String {
+        name.count > 40 ? name.prefix(39) + "…" : name
     }
 
     @discardableResult
@@ -307,15 +334,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func save(_ changed: Config) {
-        do { try changed.save() } catch { NSLog("FnSwitch: saving config failed: \(error)") }
+        do { try changed.save() } catch {
+            NSLog("FnSwitch: saving config failed: \(error)")
+            warn("Couldn't save your change", "The rules file is as it was. Check that you can edit \(Config.url.path).")
+        }
         update()
     }
 
     @objc private func addRule(_ sender: NSMenuItem) {
         // Never overwrite a config that doesn't parse.
-        guard let id = sender.representedObject as? String, var latest = try? Config.load() else { return }
+        guard let app = sender.representedObject as? [String], var latest = try? Config.load() else { return }
+        let id = app[0]
         guard !latest.rules.contains(where: { $0.apps == [id] }) else { return }
-        latest.rules.append(Rule(name: sender.title, enabled: true, when: .running, apps: [id]))
+        latest.rules.append(Rule(name: app[1], enabled: true, when: .running, apps: [id]))
         save(latest)
     }
 
@@ -327,22 +358,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func toggleLogin() {
+        let wasOn = SMAppService.mainApp.status == .enabled
         do {
-            if SMAppService.mainApp.status == .enabled {
+            if wasOn {
                 try SMAppService.mainApp.unregister()
             } else {
                 try SMAppService.mainApp.register()
             }
         } catch {
             NSLog("FnSwitch: changing Start at Login failed: \(error)")
+            warn("Couldn't turn \(wasOn ? "off" : "on") Start at Login",
+                 "You can change it in System Settings under Login Items.")
         }
+    }
+
+    private func warn(_ title: String, _ message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
     }
 
     @objc private func hideIcon() {
         guard var latest = try? Config.load() else { return }
         let alert = NSAlert()
         alert.messageText = "Hide the menu bar icon?"
-        alert.informativeText = "FnSwitch keeps working. To show the icon again, run this in Terminal:\n\nfnswitch --show-icon"
+        let command = fromHomebrew ? "fnswitch" : "\"\(Bundle.main.executablePath ?? "fnswitch")\""
+        alert.informativeText = "Your rules keep working. To show the icon again, run this in Terminal:\n\n\(command) --show-icon"
         alert.addButton(withTitle: "Hide Icon")
         alert.addButton(withTitle: "Cancel")
         NSApp.activate(ignoringOtherApps: true)
@@ -373,7 +416,7 @@ case "--hide-icon", "--show-icon":
         try config.save()
         print("Menu bar icon \(config.showMenuBarIcon == true ? "shown" : "hidden")")
     } catch {
-        print("config error: \(error)")
+        print("Couldn't read \(Config.url.path). Nothing was changed. Fix the file and try again.\n\(error)")
         exit(1)
     }
 case "--version":
@@ -384,7 +427,7 @@ case "--check":
         let rule = activeRule(in: try Config.load())
         print(rule.map { "active: \($0.name)" } ?? "no rule active")
     } catch {
-        print("config error: \(error)")
+        print("Couldn't read \(Config.url.path). Nothing was changed. Fix the file and try again.\n\(error)")
         exit(1)
     }
 case "--login":
@@ -392,7 +435,7 @@ case "--login":
         try SMAppService.mainApp.register()
         print("Start at Login enabled")
     } catch {
-        print("could not enable Start at Login: \(error)")
+        print("Couldn't turn on Start at Login.\n\(error)")
         exit(1)
     }
 case "--no-login":
@@ -400,7 +443,7 @@ case "--no-login":
         try SMAppService.mainApp.unregister()
         print("Start at Login disabled")
     } catch {
-        print("could not disable Start at Login: \(error)")
+        print("Couldn't turn off Start at Login.\n\(error)")
         exit(1)
     }
 case .some(let argument):
